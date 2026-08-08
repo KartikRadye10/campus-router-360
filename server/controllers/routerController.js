@@ -1,73 +1,96 @@
-const Router = require('../models/Router');
-const Metric = require('../models/Metric');
-const Complaint = require('../models/Complaint');
+const { processRouterData, getCopilotDiagnosis } = require('../scripts/Engine');
 
-const calculateHealthScore = (metrics = []) => {
-  if (!metrics.length) {
-    return 0;
+// In-memory cached dataset state
+let cachedRouters = null;
+
+function getDataSet() {
+  if (!cachedRouters) {
+    cachedRouters = processRouterData();
   }
-
-  const avgLatency = metrics.reduce((sum, item) => sum + item.latency_ms, 0) / metrics.length;
-  const avgPacketLoss = metrics.reduce((sum, item) => sum + item.packet_loss_pct, 0) / metrics.length;
-  const avgDisconnects = metrics.reduce((sum, item) => sum + item.disconnects, 0) / metrics.length;
-  const avgSignal = metrics.reduce((sum, item) => sum + item.signal_dbm, 0) / metrics.length;
-
-  const latencyWeight = Math.max(0, 100 - avgLatency * 1.4);
-  const lossWeight = Math.max(0, 100 - avgPacketLoss * 12);
-  const disconnectWeight = Math.max(0, 100 - avgDisconnects * 9);
-  const signalWeight = Math.max(0, Math.min(100, 100 - Math.abs(avgSignal) * 2));
-
-  return Math.round((latencyWeight * 0.25) + (lossWeight * 0.30) + (disconnectWeight * 0.25) + (signalWeight * 0.20));
-};
+  return cachedRouters;
+}
 
 const getRankings = async (req, res) => {
   try {
-    const routers = await Router.find({});
+    const dataset = getDataSet();
+    const { building, firmware, search, limit } = req.query;
 
-    const ranked = [];
+    let filtered = [...dataset];
 
-    for (const router of routers) {
-      const metrics = await Metric.find({ router_id: router.router_id }).lean();
-      const healthScore = calculateHealthScore(metrics);
-
-      ranked.push({
-        router_id: router.router_id,
-        building: router.building,
-        room: router.room,
-        model: router.model,
-        healthScore,
-        sampleMetrics: metrics.slice(-5)
-      });
+    if (building && building !== 'All') {
+      filtered = filtered.filter(r => r.building.toLowerCase() === building.toLowerCase());
     }
 
-    const worstTen = ranked
-      .sort((a, b) => a.healthScore - b.healthScore)
-      .slice(0, 10);
+    if (firmware && firmware !== 'All') {
+      filtered = filtered.filter(r => r.firmware_version.toLowerCase() === firmware.toLowerCase());
+    }
 
-    res.json({ data: worstTen });
+    if (search) {
+      const q = search.toLowerCase();
+      filtered = filtered.filter(r => 
+        r.router_id.toLowerCase().includes(q) ||
+        r.building.toLowerCase().includes(q) ||
+        r.model.toLowerCase().includes(q) ||
+        r.room.toString().includes(q)
+      );
+    }
+
+    // Sort worst performing first
+    filtered.sort((a, b) => a.health_score - b.health_score);
+
+    const maxResults = limit ? parseInt(limit, 10) : 10;
+    const resultSlice = filtered.slice(0, maxResults);
+
+    const formattedData = resultSlice.map(r => ({
+      router_id: r.router_id,
+      building: r.building,
+      room: r.room,
+      model: r.model,
+      firmware: r.firmware_version,
+      firmware_version: r.firmware_version,
+      user_type: r.user_type,
+      healthScore: r.health_score,
+      health_score: r.health_score,
+      failure_pattern: r.failure_pattern,
+      summary_metrics: r.summary_metrics,
+      complaint_count: r.complaints.length
+    }));
+
+    return res.json({
+      data: formattedData,
+      totalMatches: filtered.length,
+      totalFleetSize: dataset.length
+    });
   } catch (error) {
-    res.status(500).json({ message: 'Unable to generate rankings', error: error.message });
+    return res.status(500).json({ message: 'Unable to generate rankings', error: error.message });
   }
 };
 
 const getRouterDetails = async (req, res) => {
   try {
-    const router = await Router.findOne({ router_id: req.params.id }).lean();
+    const dataset = getDataSet();
+    const routerId = req.params.id;
+
+    const router = dataset.find(r => r.router_id.toLowerCase() === routerId.toLowerCase());
 
     if (!router) {
-      return res.status(404).json({ message: 'Router not found' });
+      return res.status(404).json({ message: `Router ${routerId} not found` });
     }
 
-    const metrics = await Metric.find({ router_id: req.params.id }).sort({ hour: 1 }).lean();
-    const complaints = await Complaint.find({ router_id: req.params.id }).sort({ date: -1 }).lean();
-
-    const healthScore = calculateHealthScore(metrics);
-
     return res.json({
-      router,
-      healthScore,
-      metrics,
-      complaints
+      router_id: router.router_id,
+      building: router.building,
+      room: router.room,
+      model: router.model,
+      firmware_version: router.firmware_version,
+      user_type: router.user_type,
+      issue_date: router.issue_date,
+      healthScore: router.health_score,
+      health_score: router.health_score,
+      failure_pattern: router.failure_pattern,
+      summary_metrics: router.summary_metrics,
+      metrics: router.hourly_metrics,
+      complaints: router.complaints
     });
   } catch (error) {
     return res.status(500).json({ message: 'Unable to fetch router details', error: error.message });
@@ -76,54 +99,78 @@ const getRouterDetails = async (req, res) => {
 
 const analyzeRouter = async (req, res) => {
   try {
-    const router = await Router.findOne({ router_id: req.params.id }).lean();
+    const dataset = getDataSet();
+    const routerId = req.params.id || req.body.router_id;
+    const question = req.query.question || req.body.question || "";
 
-    if (!router) {
-      return res.status(404).json({ message: 'Router not found' });
+    if (!routerId) {
+      return res.status(400).json({ message: 'Router ID is required' });
     }
 
-    const metrics = await Metric.find({ router_id: req.params.id }).sort({ hour: 1 }).lean();
-    const complaints = await Complaint.find({ router_id: req.params.id }).sort({ date: -1 }).lean();
+    const diagnosis = getCopilotDiagnosis(routerId, dataset, question);
 
-    const latest = metrics[metrics.length - 1] || null;
-    const avgLatency = metrics.length
-      ? metrics.reduce((sum, item) => sum + item.latency_ms, 0) / metrics.length
-      : 0;
+    if (diagnosis.error) {
+      return res.status(404).json({ message: diagnosis.error });
+    }
 
-    const healthScore = calculateHealthScore(metrics);
-
-    const cause = latest && latest.latency_ms > 35
-      ? 'High latency and packet loss are driving poor health'
-      : 'Connection quality is below expected threshold';
-
-    const evidence = [
-      `${metrics.length} telemetry samples captured`,
-      `latest latency: ${latest ? latest.latency_ms : 'n/a'} ms`,
-      `latest packet loss: ${latest ? latest.packet_loss_pct : 'n/a'}%`,
-      `${complaints.length} complaint(s) present`
-    ];
-
-    const fix = 'Audit AP coverage and inspect firmware logs for the affected room.';
-
-    return res.json({
-      router_id: router.router_id,
-      healthScore,
-      cause,
-      evidence,
-      suggestedFix: fix,
-      summary: {
-        avgLatency,
-        complaintCount: complaints.length,
-        latestMetric: latest
-      }
-    });
+    return res.json(diagnosis);
   } catch (error) {
     return res.status(500).json({ message: 'Unable to analyze router', error: error.message });
+  }
+};
+
+const getFleetSummary = async (req, res) => {
+  try {
+    const dataset = getDataSet();
+    const totalRouters = dataset.length;
+
+    const avgHealth = Number((dataset.reduce((sum, r) => sum + r.health_score, 0) / totalRouters).toFixed(1));
+    const atRiskCount = dataset.filter(r => r.health_score < 70 && r.health_score >= 50).length;
+    const criticalCount = dataset.filter(r => r.health_score < 50).length;
+    const healthyCount = dataset.filter(r => r.health_score >= 70).length;
+
+    const buildings = [...new Set(dataset.map(r => r.building))].sort();
+    const firmwares = [...new Set(dataset.map(r => r.firmware_version))].sort();
+
+    // Health Score distribution buckets (0-20, 21-40, 41-60, 61-80, 81-100)
+    const distribution = [
+      { range: '0-20', count: dataset.filter(r => r.health_score <= 20).length },
+      { range: '21-40', count: dataset.filter(r => r.health_score > 20 && r.health_score <= 40).length },
+      { range: '41-60', count: dataset.filter(r => r.health_score > 40 && r.health_score <= 60).length },
+      { range: '61-80', count: dataset.filter(r => r.health_score > 60 && r.health_score <= 80).length },
+      { range: '81-100', count: dataset.filter(r => r.health_score > 80).length },
+    ];
+
+    // Failure patterns breakdown
+    const failurePatternsMap = {};
+    dataset.forEach(r => {
+      failurePatternsMap[r.failure_pattern] = (failurePatternsMap[r.failure_pattern] || 0) + 1;
+    });
+
+    const failureClusters = Object.keys(failurePatternsMap).map(pattern => ({
+      pattern,
+      count: failurePatternsMap[pattern]
+    }));
+
+    return res.json({
+      totalRouters,
+      avgHealth,
+      atRiskCount,
+      criticalCount,
+      healthyCount,
+      buildings,
+      firmwares,
+      distribution,
+      failureClusters
+    });
+  } catch (error) {
+    return res.status(500).json({ message: 'Unable to fetch fleet summary', error: error.message });
   }
 };
 
 module.exports = {
   getRankings,
   getRouterDetails,
-  analyzeRouter
+  analyzeRouter,
+  getFleetSummary
 };

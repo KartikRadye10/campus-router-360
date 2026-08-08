@@ -9,11 +9,11 @@
     "test": "node server/scripts/test.js"
   },
   "dependencies": {
+    "cors": "^2.8.5",
     "csv-parse": "^5.5.6",
     "csv-parser": "^2.1.0",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "mongoose": "^8.4.4"
-  },
-  "devDependencies": {}
+  }
 }
