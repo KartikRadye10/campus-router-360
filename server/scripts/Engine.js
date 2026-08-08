@@ -109,7 +109,7 @@ function getCopilotDiagnosis(routerId, processedData) {
   let fix = "";
 
   // Grounded diagnostic evaluation logic
-  if (m.avg_signal < -70) {
+  if (m.avg_signal_dbm < -70) {
     cause = `Weak RF coverage and signal attenuation (${m.avg_signal_dbm} dBm average signal across 24 hours).`;
     fix = "Relocate router to a higher, central position away from concrete walls and physical obstacles.";
   } else if (router.firmware_version === 'v1.9' || router.model === 'NX-500') {

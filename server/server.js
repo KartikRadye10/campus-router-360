@@ -29,6 +29,16 @@ app.get('/health', (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Campus Router 360 API running on http://localhost:${PORT}`);
+});
+
+server.on('error', (error) => {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`Port ${PORT} is already in use. Stop the existing server or set PORT to a free port in .env.`);
+    process.exit(1);
+  }
+
+  console.error('Server startup error:', error.message);
+  process.exit(1);
 });
