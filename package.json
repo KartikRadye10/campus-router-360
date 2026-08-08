@@ -1,0 +1,17 @@
+{
+  "name": "campus-router-360",
+  "version": "1.0.0",
+  "description": "Campus router health monitoring backend",
+  "main": "server/server.js",
+  "scripts": {
+    "start": "node server/server.js",
+    "import:csv": "node server/scripts/importCsv.js"
+  },
+  "dependencies": {
+    "csv-parser": "^2.1.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "mongoose": "^8.4.4"
+  },
+  "devDependencies": {}
+}
